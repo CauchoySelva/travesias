@@ -843,6 +843,7 @@ const draco = new DRACOLoader();
 draco.setDecoderPath('https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/libs/draco/');
 loader.setDRACOLoader(draco);
 let mixer = null, bones = null;
+const pivotesOjo = [];
 const headScreen = { x: innerWidth/2, y: innerHeight*0.3 };
 
 loader.load(TUCU_URL, (gltf) => {
@@ -850,6 +851,44 @@ loader.load(TUCU_URL, (gltf) => {
   const busca = (n) => model.getObjectByName('mixamorig'+n) || model.getObjectByName('mixamorig:'+n);
   bones = { head: busca('Head'), neck: busca('Neck'), spine: busca('Spine2') };
   const headTop = busca('HeadTop_End');
+
+  /* ---------- RIG DE OJOS SIN HUESOS NUEVOS ----------
+     Los globos son dos primitivas propias (MI_EyeL/EyeR_Baked) pesadas
+     99.8% al hueso Head: el mayor peso que se escapa es 0.0029, o sea
+     que son rígidos respecto a la cabeza. Así que se pueden sacar del
+     esqueleto y colgar del hueso como mallas normales, con un pivote en
+     el centro del globo — que la caja delimitadora da exacto, porque la
+     geometría es una esfera. */
+  model.updateWorldMatrix(true, true);
+  if (bones.head){
+    const skinned = [];
+    model.traverse(o => { if (o.isSkinnedMesh) skinned.push(o); });
+    for (const m of skinned){
+      const mat = Array.isArray(m.material) ? m.material[0] : m.material;
+      if (!/Eye[LR]_Baked/i.test(mat?.name || '')) continue;
+      const idx = m.skeleton.bones.indexOf(bones.head);
+      if (idx < 0) continue;
+
+      /* del espacio de enlace al espacio local del hueso */
+      const L = new THREE.Matrix4()
+        .copy(m.skeleton.boneInverses[idx]).multiply(m.bindMatrix);
+      m.geometry.computeBoundingBox();
+      const centro = m.geometry.boundingBox.getCenter(new THREE.Vector3()).applyMatrix4(L);
+
+      const pivote = new THREE.Object3D();
+      pivote.position.copy(centro);
+      bones.head.add(pivote);
+
+      const ojo = new THREE.Mesh(m.geometry, m.material);
+      ojo.matrixAutoUpdate = false;
+      ojo.matrix.copy(new THREE.Matrix4()
+        .makeTranslation(-centro.x, -centro.y, -centro.z).multiply(L));
+      pivote.add(ojo);
+
+      m.visible = false;              /* el original sigue ahí, pero ya no se dibuja */
+      pivotesOjo.push(pivote);
+    }
+  }
 
   /* encuadre anclado a la CABEZA: en mallas skinned el bounding box
      mide la geometria en espacio de bind y la camara acaba mirando un pie */
@@ -885,11 +924,28 @@ loader.load(TUCU_URL, (gltf) => {
   msg.textContent = 'Tucu no despertó — la convocatoria funciona igual';
 });
 
-let tX=0, tY=0, gX=0, gY=0;
-const MAX_YAW = 0.55, MAX_PITCH = 0.32;
+/* ---------- mirada ----------
+   La cabeza se mueve poco y tarde; los ojos, mucho y ya. Los dos globos
+   reciben EL MISMO giro: mirada paralela, imposible que se crucen. */
+let tX = 0, tY = 0;        /* a dónde mira, en fracción de pantalla */
+let cX = 0, cY = 0;        /* cuerpo: lento  */
+let oX = 0, oY = 0;        /* ojos: rápidos  */
+let sacX = 0, sacY = 0, proxSacada = 0;
+
+const MAX_YAW = 0.55, MAX_PITCH = 0.32;   /* cabeza: recorrido corto */
+const SUBE = 1.25;                        /* mirar arriba pide más cuello que mirar abajo */
+const OJO_YAW = 0.55, OJO_PITCH = 0.34;   /* globos: recorrido amplio */
+const PESOS = 0.15 + 0.30 + 0.55;
+
 function apuntar(px, py){
-  tX = Math.max(-1, Math.min(1, (px - headScreen.x) / (innerWidth * 0.5)));
-  tY = Math.max(-1, Math.min(1, (py - headScreen.y) / (innerHeight * 0.5)));
+  tX = Math.max(-1, Math.min(1, (px - headScreen.x) / Math.max(1, innerWidth * 0.40)));
+  /* arriba y abajo se normalizan POR SEPARADO: la cabeza no está en el
+     centro de la pantalla, y con un solo divisor mirar hacia arriba nunca
+     llegaba al tope mientras que hacia abajo se saturaba enseguida */
+  const hy = headScreen.y;
+  tY = (py < hy)
+    ? -Math.min(1, (hy - py) / Math.max(1, hy * 0.85))
+    :  Math.min(1, (py - hy) / Math.max(1, (innerHeight - hy) * 0.85));
 }
 if (finePointer){
   addEventListener('mousemove', (e) => apuntar(e.clientX, e.clientY));
@@ -897,7 +953,7 @@ if (finePointer){
   let next = 0;
   setInterval(() => {
     if (performance.now() > next){
-      tX = (Math.random()*2-1)*0.7; tY = (Math.random()*2-1)*0.35;
+      apuntar(innerWidth*(0.2 + Math.random()*0.6), innerHeight*(0.12 + Math.random()*0.5));
       next = performance.now() + 1800 + Math.random()*2600;
     }
   }, 400);
@@ -905,18 +961,39 @@ if (finePointer){
 }
 
 const clock = new THREE.Clock(), _e = new THREE.Euler(), _q = new THREE.Quaternion();
-function mirar(b, w){
+function mirar(b, w, gx, gy){
   if (!b) return;
-  _e.set(MIRA_Y*gY*MAX_PITCH*w, MIRA_X*gX*MAX_YAW*w, 0);
+  _e.set(MIRA_Y*gy*MAX_PITCH*w, MIRA_X*gx*MAX_YAW*w, 0);
   _q.setFromEuler(_e); b.quaternion.multiply(_q);
 }
 (function loop(){
   requestAnimationFrame(loop);
   const dt = clock.getDelta();
-  if (mixer) mixer.update(dt);
+  if (mixer) mixer.update(dt);                 /* 1 · el Idle pone la pose base */
+
   if (bones && !reduced){
-    gX += (tX-gX)*0.08; gY += (tY-gY)*0.08;
-    mirar(bones.spine, 0.15); mirar(bones.neck, 0.30); mirar(bones.head, 0.55);
+    /* 2 · sacadas: el ojo salta entre fijaciones, no se desliza */
+    const ahora = performance.now();
+    if (ahora > proxSacada){
+      sacX = (Math.random()*2-1)*0.09;
+      sacY = (Math.random()*2-1)*0.05;
+      proxSacada = ahora + 500 + Math.random()*1900;
+    }
+    cX += (tX - cX)*0.055;  cY += (tY - cY)*0.055;   /* la cabeza va tarde, a propósito */
+    oX += (tX + sacX - oX)*0.32;  oY += (tY + sacY - oY)*0.32;
+
+    const cYv = cY < 0 ? cY * SUBE : cY;             /* el extra va solo hacia arriba */
+    mirar(bones.spine, 0.15, cX, cYv);
+    mirar(bones.neck,  0.30, cX, cYv);
+    mirar(bones.head,  0.55, cX, cYv);
+
+    /* 3 · los ojos cubren lo que a la cabeza le falta para llegar: mientras
+       va en camino el ojo toma casi todo el déficit, y cuando lo alcanza
+       el ojo se relaja hacia el centro */
+    const tope = (v, m) => Math.max(-m, Math.min(m, v));
+    const ex = MIRA_X * tope(oX*(MAX_YAW*PESOS + OJO_YAW) - cX*MAX_YAW*PESOS, OJO_YAW);
+    const ey = MIRA_Y * tope(oY*(MAX_PITCH*PESOS + OJO_PITCH) - cYv*MAX_PITCH*PESOS, OJO_PITCH);
+    for (const pv of pivotesOjo) pv.rotation.set(ey, ex, 0);
   }
   renderer.render(scene, camera);
 })();
